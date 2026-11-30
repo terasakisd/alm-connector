@@ -2,7 +2,7 @@
 /**
  * Plugin Name: 広告リンク管理 コネクタ (ALM Connector)
  * Description: ad-link-manager 本体を一切変更せず、外部アプリ（順位管理ツール）から案件のコメントアウト(disabled)を読み書きするためのREST APIだけを追加する。データは本体と同じ投稿メタ _alm_ad_campaigns / オプション alm_bt_map を共有する。
- * Version: 1.16.0
+ * Version: 1.16.1
  * Update URI: https://github.com/terasakisd/alm-connector/
  * Author: -
  *
@@ -1254,7 +1254,25 @@ class ALM_Connector {
     private function brands_for_bts($bts, $bt_map) {
         $brands = [];
         foreach ($bts as $bt) {
-            $key = strtolower($this->norm_bt($bt));
+            $raw = trim((string) $bt);
+            if ($raw === '') continue;
+            // メタモンリンク等の「#別名」値: 別名表(elj_aliases)で広告ファイル名に解決
+            if ($raw[0] === '#' && !preg_match('/^#(bt)?\d+$/i', $raw)) {
+                $files = $this->elj_alias_files();
+                $alias = urldecode(ltrim($raw, '#'));
+                if (isset($files[$alias])) {
+                    $b = $this->brand_from_url($files[$alias]);
+                    if ($b !== '') { $brands[$b] = true; continue; }
+                }
+            }
+            // キーワード値（promise.html?リファラ 等）: ファイル名から直接ブランドを導く
+            if (!preg_match('/^#?(bt)?\d+$/i', $raw)) {
+                $parts = preg_split('/[?#]/', $raw);
+                $b = $this->brand_from_url($parts[0]);
+                if ($b !== '') { $brands[$b] = true; continue; }
+            }
+            // bt ID値: bt対応表のリンク先URLから導く（従来どおり）
+            $key = strtolower($this->norm_bt($raw));
             if (isset($bt_map[$key])) {
                 $b = $this->brand_from_url($bt_map[$key]);
                 if ($b !== '') $brands[$b] = true;
