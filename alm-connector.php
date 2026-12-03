@@ -2,7 +2,7 @@
 /**
  * Plugin Name: 広告リンク管理 コネクタ (ALM Connector)
  * Description: ad-link-manager 本体を一切変更せず、外部アプリ（順位管理ツール）から案件のコメントアウト(disabled)を読み書きするためのREST APIだけを追加する。データは本体と同じ投稿メタ _alm_ad_campaigns / オプション alm_bt_map を共有する。
- * Version: 1.16.1
+ * Version: 1.17.0
  * Update URI: https://github.com/terasakisd/alm-connector/
  * Author: -
  *
@@ -48,6 +48,9 @@ class ALM_Connector {
     const RANK_META     = '_alm_rank_order';     // 順位（キー配列）を保存する投稿メタ
     const RANK_HIDDEN   = '_alm_rank_hidden';    // 順位から除外（セクションごと非表示）するキー配列
 
+    /** post_id => 除外したトピック見出しの正規化テキスト（目次から同じ項目を外すため） */
+    private $toc_hidden_texts = [];
+
     public function __construct() {
         add_action('rest_api_init', [$this, 'register_routes']);
 
@@ -59,6 +62,8 @@ class ALM_Connector {
 
         // 順位の自動入れ替え：配信時に h3#list_ ブロックを保存順に並べ替える（DB本文は無改変）
         add_filter('the_content', [$this, 'reorder_content'], 99);
+        // 目次プラグイン（[toc] 等）は保存本文の順で目次を作るため、全フィルタの後で目次の並びを見出し順に揃える
+        add_filter('the_content', [$this, 'sync_toc_order'], 99999);
 
         // 順位管理ツールの「ブラウザ直接」接続用 CORS（/alm/v1/ のみ）
         add_filter('rest_pre_serve_request', [$this, 'cors_headers'], 20, 4);
@@ -709,6 +714,7 @@ class ALM_Connector {
 
             $units = $this->find_rank_units($content);
             if (!empty($units)) {
+                $this->toc_hidden_texts[$post_id] = $this->hidden_heading_texts($units, $hasHidden ? $hidden : []);
                 $new = $this->apply_order_inplace($content, $units, $hasOrder ? $order : [], $hasHidden ? $hidden : []);
                 // 安全策：異常（極端な長さ変化等）なら元の本文を返す
                 if (is_string($new) && $new !== '') $content = $new;
@@ -717,6 +723,148 @@ class ALM_Connector {
         } catch (\Throwable $e) {
             return $content; // 何かあっても本文は壊さない
         }
+    }
+
+    /* ---------- 目次（[toc] 等）の並びを見出し順に揃える ---------- */
+
+    /**
+     * 配信時フィルタ（最後尾）：本文内にサーバー側で出力された目次（<li><a href="#…">）を、
+     * 並べ替え後のトピック見出しの順に揃える。除外したトピックの項目は目次からも外す。
+     * 番号をCSSカウンターで振る目次（Easy Table of Contents 等）なら番号も自動で追従する。
+     */
+    public function sync_toc_order($content) {
+        if (is_admin() || !is_singular(self::POST_TYPES)) return $content;
+        if (!in_the_loop() || !is_main_query()) return $content;
+        $post_id = get_the_ID();
+        if (!$post_id) return $content;
+
+        $order  = get_post_meta($post_id, self::RANK_META, true);
+        $hidden = get_post_meta($post_id, self::RANK_HIDDEN, true);
+        if (!(is_array($order) && !empty($order)) && !(is_array($hidden) && !empty($hidden))) return $content;
+        if (stripos($content, '<li') === false) return $content;
+
+        try {
+            $hiddenTexts = isset($this->toc_hidden_texts[$post_id]) ? $this->toc_hidden_texts[$post_id] : [];
+            $new = $this->apply_toc_order($content, $hiddenTexts);
+            return (is_string($new) && $new !== '') ? $new : $content;
+        } catch (\Throwable $e) {
+            return $content; // 何かあっても本文は壊さない
+        }
+    }
+
+    /** 除外(hidden)されたトピック見出し(h3)のテキストを正規化して返す（キー=テキスト） */
+    private function hidden_heading_texts($units, $hidden) {
+        $hiddenSet = [];
+        foreach ((array) $hidden as $h) { $h = strtolower(trim((string) $h)); if ($h !== '') $hiddenSet[$h] = true; }
+        $texts = [];
+        if (empty($hiddenSet)) return $texts;
+        foreach ($units as $u) {
+            if ($u['tag'] !== 'h3' || !isset($hiddenSet[$u['key']])) continue;
+            if (!preg_match('/^<h3\b[^>]*>(.*?)<\/h3>/is', $u['html'], $hm)) continue;
+            $t = $this->norm_toc_text($hm[1]);
+            if ($t !== '') $texts[$t] = true;
+        }
+        return $texts;
+    }
+
+    /** 目次項目と見出しの突き合わせ用：タグ・記号・空白を落とした小文字テキスト */
+    private function norm_toc_text($html) {
+        // 目次プラグインが文字として埋め込む番号（Table of Contents Plus 等）は見出しに無いので除く
+        $html = preg_replace('/<span\b[^>]*toc_number[^>]*>.*?<\/span>/is', '', (string) $html);
+        $t = html_entity_decode(wp_strip_all_tags((string) $html), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        $t = preg_replace('/[^\p{L}\p{N}]+/u', '', $t);
+        return function_exists('mb_strtolower') ? mb_strtolower((string) $t) : strtolower((string) $t);
+    }
+
+    /**
+     * 目次の <li> を「リンク先のトピック見出しが本文に出てくる順」に並べ替える。
+     * 対象は、リンク先 id がトピック見出し(h3)の中にある項目だけ。隣り合う項目のまとまりごとに並べ替えるので、
+     * 順位対象でない見出しの項目や、階層の違う項目は動かさない（子階層の <ul> は親の項目と一緒に動く）。
+     */
+    private function apply_toc_order($content, $hiddenTexts) {
+        // トピック見出しタグ内の id（見出し自身の id／目次プラグインが差し込むアンカー）→ 本文上の位置
+        $idPos = [];
+        foreach ($this->find_rank_units($content) as $u) {
+            if ($u['tag'] !== 'h3') continue;
+            if (!preg_match('/^<h3\b[^>]*>.*?<\/h3>/is', $u['html'], $hm)) continue;
+            if (preg_match_all('/\bid\s*=\s*["\']([^"\']+)["\']/i', $hm[0], $im)) {
+                foreach ($im[1] as $id) {
+                    if (!isset($idPos[$id])) $idPos[$id] = $u['start'];
+                }
+            }
+        }
+        if (empty($idPos) && empty($hiddenTexts)) return $content;
+
+        $pattern = '/(<li\b[^>]*>)\s*<a\b[^>]*\bhref\s*=\s*["\']#([^"\']+)["\'][^>]*>(.*?)<\/a>/is';
+        if (!preg_match_all($pattern, $content, $lm, PREG_OFFSET_CAPTURE)) return $content;
+
+        $items = [];
+        $lastEnd = -1;
+        $n = count($lm[0]);
+        for ($i = 0; $i < $n; $i++) {
+            $start = $lm[1][$i][1];
+            if ($start < $lastEnd) continue; // 対象項目の内側（子階層）は親と一緒に動かす
+            $target = $lm[2][$i][0];
+            $decoded = rawurldecode($target);
+            $pos = null;
+            $remove = false;
+            if (isset($idPos[$target])) {
+                $pos = $idPos[$target];
+            } elseif (isset($idPos[$decoded])) {
+                $pos = $idPos[$decoded];
+            } elseif (!empty($hiddenTexts)) {
+                // リンク先が本文から消えていて、かつ除外したトピックの見出しと同じ文言 → 目次からも外す
+                $t = $this->norm_toc_text($lm[3][$i][0]);
+                $exists = preg_match('/\bid\s*=\s*["\'](?:' . preg_quote($target, '/') . '|' . preg_quote($decoded, '/') . ')["\']/', $content);
+                if ($t !== '' && isset($hiddenTexts[$t]) && !$exists) $remove = true;
+            }
+            if ($pos === null && !$remove) continue;
+
+            $end = $this->match_element_end($content, 'li', $start + strlen($lm[1][$i][0]));
+            if ($end === null) continue;
+            $items[] = ['start' => $start, 'end' => $end, 'pos' => $pos, 'remove' => $remove];
+            $lastEnd = $end;
+        }
+        if (empty($items)) return $content;
+
+        // 隣り合う（間が空白のみの）項目を1グループにまとめる
+        $runs = [];
+        $cur = [];
+        foreach ($items as $i => $it) {
+            if ($i > 0) {
+                $gapStart = $items[$i - 1]['end'];
+                $gap = substr($content, $gapStart, $it['start'] - $gapStart);
+                if (trim($gap) !== '') { $runs[] = $cur; $cur = []; }
+            }
+            $cur[] = $i;
+        }
+        if (!empty($cur)) $runs[] = $cur;
+
+        $replacements = [];
+        foreach ($runs as $run) {
+            $kept = array_values(array_filter($run, function ($i) use ($items) { return !$items[$i]['remove']; }));
+            usort($kept, function ($a, $b) use ($items) {
+                if ($items[$a]['pos'] !== $items[$b]['pos']) return $items[$a]['pos'] <=> $items[$b]['pos'];
+                return $a <=> $b;
+            });
+            if ($kept === $run) continue; // 既に見出し順
+            for ($s = 0; $s < count($run); $s++) {
+                $slot = $items[$run[$s]];
+                $html = '';
+                if ($s < count($kept)) {
+                    $src = $items[$kept[$s]];
+                    $html = substr($content, $src['start'], $src['end'] - $src['start']);
+                }
+                $replacements[] = ['start' => $slot['start'], 'len' => $slot['end'] - $slot['start'], 'html' => $html];
+            }
+        }
+        if (empty($replacements)) return $content;
+
+        usort($replacements, function ($a, $b) { return $b['start'] <=> $a['start']; });
+        foreach ($replacements as $rp) {
+            $content = substr_replace($content, $rp['html'], $rp['start'], $rp['len']);
+        }
+        return $content;
     }
 
     /* ---------- 縦型（ブランド＝列）比較表の列入れ替え ---------- */
